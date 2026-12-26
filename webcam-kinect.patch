@@ -1,0 +1,710 @@
+diff --git a/docs/kinect.md b/docs/kinect.md
+index 6d38c2c..b983f0f 100644
+--- a/docs/kinect.md
++++ b/docs/kinect.md
+@@ -133,7 +133,7 @@ pushed `v*` tag also publishes a release with the zip, its checksum,
+ 
+ | Cvar | Default | |
+ | --- | --- | --- |
+-| `nui_camera` | `auto` | `auto`, `kinect1`, `kinect2`, `synthetic` (a test figure) or `none` |
++| `nui_camera` | `auto` | `auto`, `kinect1`, `kinect2`, `webcam` (see `tools/webcam_kinect`), `synthetic` (a test figure) or `none` |
+ | `nui_camera_mirror` | `false` | Mirror the frames |
+ | `nui_camera_log` | `false` | Log every camera request |
+ | `nui_kinect2_zoom` | `1.3` | Kinect 2 virtual step back (1.0-1.6) |
+diff --git a/src/xenia/app/kinect_dialog.cc b/src/xenia/app/kinect_dialog.cc
+index 31ccfc2..20c12b3 100644
+--- a/src/xenia/app/kinect_dialog.cc
++++ b/src/xenia/app/kinect_dialog.cc
+@@ -56,12 +56,14 @@ constexpr Mode kModes[] = {
+     {"auto", "Automatic"},
+     {"kinect1", "Kinect for Xbox 360"},
+     {"kinect2", "Kinect for Xbox One"},
++    {"webcam", "Webcam (experimental)"},
+     {"synthetic", "Test figure (no sensor)"},
+     {"none", "Off"},
+ };
+ 
+ bool IsSensorMode(const std::string& mode) {
+-  return mode == "auto" || mode == "kinect1" || mode == "kinect2";
++  return mode == "auto" || mode == "kinect1" || mode == "kinect2" ||
++         mode == "webcam";
+ }
+ 
+ const ImVec4 kGood(0.45f, 0.85f, 0.45f, 1.0f);
+@@ -275,7 +277,10 @@ void KinectDialog::DrawSetup(bool starting, bool streaming) {
+                        "for permission, click Yes.");
+   } else if (!starting && !streaming) {
+ #if XE_PLATFORM_WIN32
+-    if (hardware_.camera && hardware_.needs_driver) {
++    if (cvars::nui_camera == "webcam") {
++      ImGui::TextColored(kWarn, "%s",
++                         KinectCamera::Get()->GetStatus().message.c_str());
++    } else if (hardware_.camera && hardware_.needs_driver) {
+       ImGui::TextColored(kWarn,
+                          "Kinect found. Its driver needs to be set up once "
+                          "on this PC.");
+@@ -323,7 +328,7 @@ void KinectDialog::DrawSetup(bool starting, bool streaming) {
+     StartSensor(true);
+   }
+ #if XE_PLATFORM_WIN32
+-  if (!offer_setup) {
++  if (!offer_setup && cvars::nui_camera != "webcam") {
+     ImGui::SameLine();
+     if (ImGui::Button("Set up driver again")) {
+       InstallDriver();
+diff --git a/src/xenia/kernel/xboxkrnl/nui_kinect.h b/src/xenia/kernel/xboxkrnl/nui_kinect.h
+index 7842030..8d84520 100644
+--- a/src/xenia/kernel/xboxkrnl/nui_kinect.h
++++ b/src/xenia/kernel/xboxkrnl/nui_kinect.h
+@@ -20,7 +20,7 @@ namespace xe {
+ namespace kernel {
+ namespace xboxkrnl {
+ 
+-enum class KinectSensorKind { kNone, kKinect1, kKinect2 };
++enum class KinectSensorKind { kNone, kKinect1, kKinect2, kWebcam };
+ 
+ inline const char* KinectSensorName(KinectSensorKind kind) {
+   switch (kind) {
+@@ -28,6 +28,8 @@ inline const char* KinectSensorName(KinectSensorKind kind) {
+       return "Kinect for Xbox 360";
+     case KinectSensorKind::kKinect2:
+       return "Kinect for Xbox One";
++    case KinectSensorKind::kWebcam:
++      return "Webcam";
+     default:
+       return "No Kinect";
+   }
+@@ -68,7 +70,8 @@ class KinectCamera {
+   static KinectCamera* Get();
+ 
+   // Opens a sensor and starts capturing, if that has not been tried yet.
+-  // mode: "auto" (a Kinect 1, else a Kinect 2), "kinect1" or "kinect2".
++  // mode: "auto" (a Kinect 1, else a Kinect 2), "kinect1", "kinect2" or
++  // "webcam".
+   // Returns whether a sensor is streaming.
+   bool Start(const std::string& mode);
+ 
+diff --git a/src/xenia/kernel/xboxkrnl/nui_kinect_win.cc b/src/xenia/kernel/xboxkrnl/nui_kinect_win.cc
+index 7e6d4ee..503a425 100644
+--- a/src/xenia/kernel/xboxkrnl/nui_kinect_win.cc
++++ b/src/xenia/kernel/xboxkrnl/nui_kinect_win.cc
+@@ -39,6 +39,8 @@
+ #include <cfgmgr32.h>
+ #include <setupapi.h>
+ 
++#include "xenia/kernel/xboxkrnl/nui_webcam_source.h"
++
+ #pragma comment(lib, "cfgmgr32.lib")
+ #pragma comment(lib, "ole32.lib")
+ #pragma comment(lib, "setupapi.lib")
+@@ -136,9 +138,17 @@ struct KinectCamera::Impl {
+     message = std::move(text);
+   }
+ 
++  // Frames come from webcam_kinect.py instead of the runtime DLL.
++  void UseWebcam() {
++    open = webcam::Open;
++    frame_size = webcam::FrameSize;
++    read = webcam::Read;
++    close = webcam::Close;
++  }
++
+   bool Load() {
+     if (load_tried) {
+-      return module != nullptr;
++      return module != nullptr && BindRuntime();
+     }
+     load_tried = true;
+     auto path =
+@@ -152,6 +162,10 @@ struct KinectCamera::Impl {
+       SetMessage("The kinect folder next to xenia_canary.exe is missing.");
+       return false;
+     }
++    return BindRuntime();
++  }
++
++  bool BindRuntime() {
+     auto api_version = reinterpret_cast<ApiVersionFn>(
+         GetProcAddress(module, "xk_api_version"));
+     auto set_log = reinterpret_cast<SetLogCallbackFn>(
+@@ -188,6 +202,10 @@ struct KinectCamera::Impl {
+                                             : "did not start");
+       in_use |= result == kRuntimeOpenFailed;
+     }
++    if (kinds.front() == KinectSensorKind::kWebcam) {
++      SetMessage("Start webcam_kinect.py first, then press Retry.");
++      return KinectSensorKind::kNone;
++    }
+     LogKinectDevices();
+     SetMessage(in_use ? "The Kinect is in use by another program. Close it and "
+                         "press Retry."
+@@ -351,11 +369,15 @@ bool KinectCamera::Start(const std::string& mode) {
+     return impl_->streaming;
+   }
+   impl_->started = true;
+-  if (!impl_->Load()) {
++  if (mode == "webcam") {
++    impl_->UseWebcam();
++  } else if (!impl_->Load()) {
+     return false;
+   }
+   std::vector<KinectSensorKind> kinds;
+-  if (mode == "kinect1") {
++  if (mode == "webcam") {
++    kinds = {KinectSensorKind::kWebcam};
++  } else if (mode == "kinect1") {
+     kinds = {KinectSensorKind::kKinect1};
+   } else if (mode == "kinect2") {
+     kinds = {KinectSensorKind::kKinect2};
+diff --git a/src/xenia/kernel/xboxkrnl/nui_webcam_source.h b/src/xenia/kernel/xboxkrnl/nui_webcam_source.h
+new file mode 100644
+index 0000000..54d4d1f
+--- /dev/null
++++ b/src/xenia/kernel/xboxkrnl/nui_webcam_source.h
+@@ -0,0 +1,117 @@
++/**
++ ******************************************************************************
++ * Xenia : Xbox 360 Emulator Research Project                                 *
++ ******************************************************************************
++ * Copyright 2026 Ben Vanik. All rights reserved.                             *
++ * Released under the BSD license - see LICENSE in the root for more details. *
++ ******************************************************************************
++ */
++
++#ifndef XENIA_KERNEL_XBOXKRNL_NUI_WEBCAM_SOURCE_H_
++#define XENIA_KERNEL_XBOXKRNL_NUI_WEBCAM_SOURCE_H_
++
++// Frames made from a webcam by tools/webcam_kinect/webcam_kinect.py, read from
++// shared memory. The functions have the signatures and return values of the
++// kinect runtime (tools/kinect_runtime/xenia_kinect.h), so they stand in for
++// it. Include after windows.h.
++
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstring>
++#include <thread>
++
++namespace xe {
++namespace kernel {
++namespace xboxkrnl {
++namespace webcam {
++
++constexpr int kWidth = 640;
++constexpr int kHeight = 480;
++constexpr uint32_t kMagic = 0x43574B58;
++constexpr uint32_t kVersion = 1;
++constexpr size_t kRgbBytes = size_t(kWidth) * kHeight * 3;
++constexpr size_t kDepthBytes = size_t(kWidth) * kHeight * 2;
++
++struct Header {
++  uint32_t magic;
++  uint32_t version;
++  uint32_t width;
++  uint32_t height;
++  uint32_t sequence;  // odd while the frame is being written
++  uint32_t frame;
++  uint32_t reserved[10];
++};
++static_assert(sizeof(Header) == 64, "Shared with webcam_kinect.py");
++
++inline HANDLE mapping = nullptr;
++inline const uint8_t* view = nullptr;
++inline uint32_t last_frame = 0;
++
++inline void Close() {
++  if (view) {
++    UnmapViewOfFile(view);
++    view = nullptr;
++  }
++  if (mapping) {
++    CloseHandle(mapping);
++    mapping = nullptr;
++  }
++}
++
++inline int Open(int) {
++  Close();
++  mapping = OpenFileMappingW(FILE_MAP_READ, FALSE, L"Local\\XeniaWebcamKinect");
++  if (!mapping) {
++    return -2;  // XK_ERROR_NO_DEVICE
++  }
++  view = static_cast<const uint8_t*>(
++      MapViewOfFile(mapping, FILE_MAP_READ, 0, 0,
++                    sizeof(Header) + kRgbBytes + kDepthBytes));
++  auto header = reinterpret_cast<const Header*>(view);
++  if (!view || header->magic != kMagic || header->version != kVersion ||
++      header->width != kWidth || header->height != kHeight) {
++    Close();
++    return -4;  // XK_ERROR_START_FAILED
++  }
++  last_frame = 0;
++  return 0;
++}
++
++inline int FrameSize(int* width, int* height) {
++  *width = kWidth;
++  *height = kHeight;
++  return 0;
++}
++
++inline int Read(uint8_t* rgb, uint16_t* depth, int timeout_ms) {
++  if (!view) {
++    return -1;  // XK_ERROR_NOT_OPEN
++  }
++  auto header = reinterpret_cast<const volatile Header*>(view);
++  const auto deadline =
++      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
++  do {
++    const uint32_t before = header->sequence;
++    std::atomic_thread_fence(std::memory_order_acquire);
++    const uint32_t frame = header->frame;
++    if (!(before & 1) && frame != last_frame) {
++      std::memcpy(rgb, view + sizeof(Header), kRgbBytes);
++      std::memcpy(depth, view + sizeof(Header) + kRgbBytes, kDepthBytes);
++      std::atomic_thread_fence(std::memory_order_acquire);
++      if (header->sequence == before) {
++        last_frame = frame;
++        return 0;  // XK_OK
++      }
++    }
++    std::this_thread::sleep_for(std::chrono::milliseconds(2));
++  } while (std::chrono::steady_clock::now() < deadline);
++  return 1;  // XK_TIMEOUT
++}
++
++}  // namespace webcam
++}  // namespace xboxkrnl
++}  // namespace kernel
++}  // namespace xe
++
++#endif  // XENIA_KERNEL_XBOXKRNL_NUI_WEBCAM_SOURCE_H_
+diff --git a/src/xenia/kernel/xboxkrnl/xboxkrnl_nui_camera.cc b/src/xenia/kernel/xboxkrnl/xboxkrnl_nui_camera.cc
+index 542b2c6..01c55fc 100644
+--- a/src/xenia/kernel/xboxkrnl/xboxkrnl_nui_camera.cc
++++ b/src/xenia/kernel/xboxkrnl/xboxkrnl_nui_camera.cc
+@@ -70,7 +70,8 @@
+ DEFINE_string(nui_camera, "auto",
+               "Kinect sensor: auto (a Kinect for Xbox 360 if one is connected, "
+               "else a Kinect for Xbox One, else none), kinect1, kinect2, "
+-              "synthetic (a test figure, no sensor needed), none.",
++              "webcam (frames from tools/webcam_kinect), synthetic (a test figure, "
++              "no sensor needed), none.",
+               "NUI");
+ DEFINE_int32(nui_kinect2_pan, 0,
+              "Kinect for Xbox One: slide the view sideways, in sensor pixels "
+diff --git a/tools/webcam_kinect/README.md b/tools/webcam_kinect/README.md
+new file mode 100644
+index 0000000..66b9827
+--- /dev/null
++++ b/tools/webcam_kinect/README.md
+@@ -0,0 +1,43 @@
++# Webcam no lugar do Kinect (experimental) - teste inicial com Dance Central 3
++
++O Dance Central 3 chega só até o menu principal nesta versão do emulador,
++mesmo com um Kinect. O objetivo aqui é saber se o jogo enxerga o jogador.
++
++## Teste A: boneco sintético (sem compilar nada)
++
++1. Use o zip da página de releases do xenia-kinect2.
++2. Abra o xenia_canary.exe, menu HID > Kinect..., Sensor: "Test figure".
++3. Abra o Dance Central 3, espere 1 minuto no jogo e feche o Xenia.
++4. Na pasta do xenia_canary.exe:  python check_skeleton.py xenia-skeleton.csv
++
++Linhas com "tracked" = o jogo rastreou o boneco. Sem arquivo ou sem linhas =
++não rastreou. O boneco não mexe os braços, então não navega nos menus.
++
++## Teste B: webcam
++
++Compilar (Windows):
++
++    git clone -c core.autocrlf=false https://github.com/dsons/xenia-kinect2
++    cd xenia-kinect2
++    git apply caminho\para\webcam-kinect.patch
++    .\For-Developers-Build-From-Source.cmd
++
++O zip pronto sai em build\release. Depois, com Python 3.12:
++
++    pip install -r tools\webcam_kinect\requirements.txt
++    python tools\webcam_kinect\webcam_kinect.py --height 1.75
++
++(troque 1.75 pela sua altura; na primeira vez o modelo de pose é baixado).
++
++1. Deixe o programa aberto ANTES de abrir o jogo.
++2. No Xenia: HID > Kinect..., Sensor: "Webcam (experimental)".
++3. Câmera nivelada, mais ou menos na altura da cintura, corpo inteiro visível.
++4. Abra o Dance Central 3 e depois rode o check_skeleton.py.
++
++Ajustes:
++
++- Meça sua distância com uma trena. Se o programa mostrar MAIS que o real,
++  aumente --dfov (padrão 70); se mostrar menos, diminua.
++- Sala pequena: --zoom 1.2
++- Câmera inclinada para baixo: --pitch 10 (prefira deixar nivelada).
++- Outra câmera: --camera 1
+diff --git a/tools/webcam_kinect/check_skeleton.py b/tools/webcam_kinect/check_skeleton.py
+new file mode 100644
+index 0000000..250d2e4
+--- /dev/null
++++ b/tools/webcam_kinect/check_skeleton.py
+@@ -0,0 +1,23 @@
++"""Summarises xenia-skeleton.csv: did the game's tracker see a player?"""
++
++import csv
++import sys
++
++
++def main(path):
++    with open(path, newline="") as f:
++        rows = list(csv.DictReader(f))
++    if not rows:
++        print("No tracked skeleton: the game never saw a player.")
++        return
++    seconds = (int(rows[-1]["ms"]) - int(rows[0]["ms"])) / 1000
++    print(f"{len(rows)} skeleton frames over {seconds:.0f} s, "
++          f"{len({r['tracking_id'] for r in rows})} tracking id(s)")
++    for key in rows[0]:
++        if key.endswith("_state"):
++            tracked = sum(r[key] == "2" for r in rows) / len(rows)
++            print(f"  {key[:-6]:16} tracked {tracked:4.0%}")
++
++
++if __name__ == "__main__":
++    main(sys.argv[1] if len(sys.argv) > 1 else "xenia-skeleton.csv")
+diff --git a/tools/webcam_kinect/requirements.txt b/tools/webcam_kinect/requirements.txt
+new file mode 100644
+index 0000000..9c61d7c
+--- /dev/null
++++ b/tools/webcam_kinect/requirements.txt
+@@ -0,0 +1,2 @@
++mediapipe
++numpy
+diff --git a/tools/webcam_kinect/webcam_kinect.py b/tools/webcam_kinect/webcam_kinect.py
+new file mode 100644
+index 0000000..fd620dc
+--- /dev/null
++++ b/tools/webcam_kinect/webcam_kinect.py
+@@ -0,0 +1,323 @@
++"""Webcam -> fake Kinect frames for Xenia (nui_camera = "webcam"). Experimental.
++
++Finds the player with MediaPipe Pose, draws a body of capsules at the estimated
++distance inside a synthetic room, and publishes 640x480 colour + depth (mm) in
++shared memory. Start this BEFORE opening the game. Esc in the preview quits.
++"""
++
++import argparse
++import math
++import mmap
++import struct
++import sys
++import time
++import urllib.request
++from pathlib import Path
++
++import cv2
++import numpy as np
++
++W, H = 640, 480
++FOCAL = 525.0  # Xbox 360 Kinect pinhole
++CX, CY = 319.5, 239.5
++# Keep in sync with src/xenia/kernel/xboxkrnl/nui_webcam_source.h
++MAPPING = "Local\\XeniaWebcamKinect"
++MAGIC, VERSION, HEADER = 0x43574B58, 1, 64
++SIZE = HEADER + W * H * 3 + W * H * 2
++MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
++             "pose_landmarker_full/float16/latest/pose_landmarker_full.task")
++
++# (landmark or tuple to average, same, radius in metres)
++L_SH, R_SH, L_HIP, R_HIP = 11, 12, 23, 24
++BONES = [
++    ((L_SH, R_SH), (L_HIP, R_HIP), 0.14),
++    (L_SH, L_HIP, 0.09), (R_SH, R_HIP, 0.09),
++    (L_SH, R_SH, 0.08), (L_HIP, R_HIP, 0.11),
++    ((L_SH, R_SH), (7, 8), 0.055), ((7, 8), (7, 8), 0.11),
++    (L_SH, 13, 0.055), (13, 15, 0.04), (15, 19, 0.045),
++    (R_SH, 14, 0.055), (14, 16, 0.04), (16, 20, 0.045),
++    (L_HIP, 25, 0.085), (25, 27, 0.06), (27, 31, 0.045),
++    (R_HIP, 26, 0.085), (26, 28, 0.06), (28, 32, 0.045),
++]
++
++RAY_X, RAY_Y = np.meshgrid((np.arange(W) - CX) / FOCAL,
++                           (np.arange(H) - CY) / FOCAL)
++
++
++class View:
++    """Maps the webcam picture onto the virtual Kinect (640x480, f=525).
++
++    zoom > 1 is a virtual step back: a wider view, with depths times zoom.
++    """
++
++    def __init__(self, width, height, dfov, zoom):
++        self.zoom = zoom
++        self.focal = math.hypot(width, height) / 2 / math.tan(
++            math.radians(dfov) / 2)
++        self.cx, self.cy = (width - 1) / 2, (height - 1) / 2
++        s = FOCAL / (self.focal * zoom)
++        self.matrix = np.float32([[s, 0, CX - s * self.cx],
++                                  [0, s, CY - s * self.cy]])
++
++    def warp(self, image):
++        return cv2.warpAffine(image, self.matrix, (W, H),
++                              flags=cv2.INTER_LINEAR)
++
++
++def room_depth(floor_height, pitch, wall):
++    """Metres, real-camera scale: a floor and a back wall."""
++    p = math.radians(pitch)
++    down = RAY_Y * math.cos(p) + math.sin(p)
++    with np.errstate(divide="ignore", invalid="ignore"):
++        floor = np.where(down > 1e-3, floor_height / down, np.inf)
++    return np.minimum(floor, wall).astype(np.float32)
++
++
++def draw_capsule(z, p0, p1, radius, zoom):
++    """Draws the front of a capsule between two camera-space points."""
++    f = FOCAL / zoom
++    a = np.array([CX + f * p0[0] / p0[2], CY + f * p0[1] / p0[2]])
++    b = np.array([CX + f * p1[0] / p1[2], CY + f * p1[1] / p1[2]])
++    pad = f * radius / max(min(p0[2], p1[2]), 0.3) + 1
++    x0, y0 = np.maximum(np.floor(np.minimum(a, b) - pad), 0).astype(int)
++    x1, y1 = np.minimum(np.ceil(np.maximum(a, b) + pad) + 1, (W, H)).astype(int)
++    if x0 >= x1 or y0 >= y1:
++        return
++    yy, xx = np.mgrid[y0:y1, x0:x1]
++    ab = b - a
++    t = ((xx - a[0]) * ab[0] + (yy - a[1]) * ab[1]) / max(ab @ ab, 1e-6)
++    t = np.clip(t, 0, 1)
++    depth = p0[2] + t * (p1[2] - p0[2])
++    r_px = f * radius / np.maximum(depth, 0.3)
++    d = np.hypot(xx - (a[0] + t * ab[0]), yy - (a[1] + t * ab[1])) / r_px
++    front = depth - radius * np.sqrt(np.clip(1 - d * d, 0, 1))
++    roi = z[y0:y1, x0:x1]
++    np.copyto(roi, np.minimum(roi, front), where=d <= 1)
++
++
++def fit_translation(world, pixels, weights, view):
++    """Least squares camera translation that projects `world` onto `pixels`."""
++    du, dv = pixels[:, 0] - view.cx, pixels[:, 1] - view.cy
++    n, f = len(world), view.focal
++    a = np.zeros((2 * n, 3))
++    a[:n, 0], a[:n, 2] = f, -du
++    a[n:, 1], a[n:, 2] = f, -dv
++    b = np.concatenate([du * world[:, 2] - f * world[:, 0],
++                        dv * world[:, 2] - f * world[:, 1]])
++    w = np.concatenate([weights, weights])
++    return np.linalg.lstsq(a * w[:, None], b * w, rcond=None)[0]
++
++
++class Body:
++    """Turns one pose into camera-space joints, smoothed over time."""
++
++    def __init__(self, view, user_height, pitch, camera_height):
++        self.view, self.user_height, self.pitch = view, user_height, pitch
++        self.scale = self.t = None
++        self.floor = camera_height
++        self.floor_seen = False
++
++    def joints(self, pixels, world, visibility):
++        def length(i, j):
++            return np.linalg.norm(world[i] - world[j])
++
++        # Shoulder to ankle is about 0.78 of a person's height.
++        chain = (np.linalg.norm((world[L_SH] + world[R_SH]) -
++                                (world[L_HIP] + world[R_HIP])) / 2 +
++                 (length(23, 25) + length(24, 26)) / 2 +
++                 (length(25, 27) + length(26, 28)) / 2)
++        if chain < 0.3:
++            return None
++        legs_seen = visibility[25:29].min() > 0.5
++        if legs_seen or self.scale is None:
++            scale = 0.78 * self.user_height / chain
++            self.scale = scale if self.scale is None else (
++                0.95 * self.scale + 0.05 * scale)
++        world = world * self.scale
++        t = fit_translation(world, pixels,
++                            np.clip(visibility, 0.05, 1), self.view)
++        if not 0.5 < t[2] < 6:
++            return None
++        self.t = t if self.t is None else 0.6 * self.t + 0.4 * t
++        # Depth from the fit; position from the picture, so that the body
++        # stays aligned with the colour frame.
++        z = np.maximum(world[:, 2] + self.t[2], 0.3)
++        joints = np.stack([(pixels[:, 0] - self.view.cx) * z / self.view.focal,
++                           (pixels[:, 1] - self.view.cy) * z / self.view.focal,
++                           z], axis=1)
++        if visibility[27:33].max() > 0.5:
++            p = math.radians(self.pitch)
++            feet = joints[27:33][visibility[27:33] > 0.5]
++            floor = (feet[:, 1] * math.cos(p) +
++                     feet[:, 2] * math.sin(p)).max() + 0.04
++            keep = 0.95 if self.floor_seen else 0.0
++            self.floor = keep * self.floor + (1 - keep) * floor
++            self.floor_seen = True
++        return joints
++
++
++def render(joints, visibility, mask, floor, args):
++    """Returns uint16 depth in mm. mask is in the virtual view, 0..1."""
++    room = room_depth(floor, args.pitch, args.wall)
++    if joints is not None:
++        body = np.full((H, W), np.inf, np.float32)
++        for a, b, radius in BONES:
++            ia, ib = np.atleast_1d(a), np.atleast_1d(b)
++            if min(visibility[ia].max(), visibility[ib].max()) < 0.3:
++                continue
++            draw_capsule(body, joints[ia].mean(axis=0),
++                         joints[ib].mean(axis=0), radius, args.zoom)
++        drawn = np.isfinite(body)
++        if drawn.any():
++            if mask is not None:
++                # The silhouette decides the outline; capsules the depth.
++                inside = mask > 0.5
++                _, labels = cv2.distanceTransformWithLabels(
++                    (~drawn).astype(np.uint8), cv2.DIST_L2, 5,
++                    labelType=cv2.DIST_LABEL_PIXEL)
++                lookup = np.zeros(labels.max() + 1, np.float32)
++                lookup[labels[drawn]] = body[drawn]
++                body = np.where(inside, lookup[labels], np.inf)
++            room = np.minimum(room, body)
++    mm = room * 1000 * args.zoom
++    mm[(mm < 400) | (mm > 4500)] = 0
++    return mm.astype(np.uint16)
++
++
++class Publisher:
++    def __init__(self, buffer=None):
++        if buffer is None:
++            if sys.platform != "win32":
++                sys.exit("Shared memory output needs Windows.")
++            buffer = mmap.mmap(-1, SIZE, tagname=MAPPING)
++        self.buffer, self.seq, self.frame = buffer, 0, 0
++        struct.pack_into("<6I", buffer, 0, MAGIC, VERSION, W, H, 0, 0)
++
++    def send(self, rgb, depth):
++        self.seq = (self.seq + 1) & 0xFFFFFFFF  # odd: being written
++        struct.pack_into("<I", self.buffer, 16, self.seq)
++        start = HEADER + W * H * 3
++        self.buffer[HEADER:start] = rgb.tobytes()
++        self.buffer[start:SIZE] = depth.astype("<u2").tobytes()
++        self.frame = (self.frame + 1) & 0xFFFFFFFF
++        struct.pack_into("<I", self.buffer, 20, self.frame)
++        self.seq = (self.seq + 1) & 0xFFFFFFFF
++        struct.pack_into("<I", self.buffer, 16, self.seq)
++
++
++def preview(rgb, depth, distance, fps):
++    shade = np.where(depth > 0, 255 - np.minimum(depth / 4500 * 220, 220), 0)
++    picture = np.hstack([cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR),
++                         cv2.cvtColor(shade.astype(np.uint8),
++                                      cv2.COLOR_GRAY2BGR)])
++    picture = cv2.flip(picture[:, :W], 1), cv2.flip(picture[:, W:], 1)
++    picture = np.hstack(picture)
++    text = "no player" if distance is None else f"player at {distance:.1f} m"
++    cv2.putText(picture, f"{text}  {fps:.0f} fps", (10, 25),
++                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
++    return picture
++
++
++def parse_args(argv=None):
++    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
++    p.add_argument("--camera", type=int, default=0)
++    p.add_argument("--height", type=float, default=1.75,
++                   help="player's height in metres")
++    p.add_argument("--dfov", type=float, default=70.0,
++                   help="webcam diagonal field of view, degrees")
++    p.add_argument("--zoom", type=float, default=1.0,
++                   help="virtual step back, 1.0 to 1.6, for small rooms")
++    p.add_argument("--pitch", type=float, default=0.0,
++                   help="camera tilt, degrees, positive = looking down")
++    p.add_argument("--camera-height", type=float, default=1.0,
++                   help="first guess, until the feet are seen")
++    p.add_argument("--wall", type=float, default=4.0,
++                   help="synthetic back wall, metres")
++    p.add_argument("--model", type=Path,
++                   default=Path(__file__).with_name("pose_landmarker_full.task"))
++    p.add_argument("--image", type=Path,
++                   help="process one picture and save preview.png (no camera)")
++    return p.parse_args(argv)
++
++
++def main(argv=None):
++    args = parse_args(argv)
++    import mediapipe as mp
++    from mediapipe.tasks.python import BaseOptions, vision
++
++    if not args.model.exists():
++        print("Downloading the pose model...")
++        partial = args.model.with_suffix(".part")
++        urllib.request.urlretrieve(MODEL_URL, partial)
++        partial.replace(args.model)
++    options = vision.PoseLandmarkerOptions(
++        base_options=BaseOptions(model_asset_buffer=args.model.read_bytes()),
++        running_mode=vision.RunningMode.VIDEO, num_poses=1,
++        output_segmentation_masks=True)
++
++    capture = publisher = None
++    if args.image:
++        still = cv2.imread(str(args.image))
++        if still is None:
++            sys.exit(f"Cannot read {args.image}")
++    else:
++        backend = cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
++        capture = cv2.VideoCapture(args.camera, backend)
++        capture.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
++        capture.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
++        capture.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
++        capture.set(cv2.CAP_PROP_FPS, 30)
++        if not capture.isOpened():
++            sys.exit(f"Cannot open camera {args.camera}")
++        publisher = Publisher()
++
++    view = body = None
++    last_ms, fps = 0, 0.0
++    with vision.PoseLandmarker.create_from_options(options) as landmarker:
++        while True:
++            if capture:
++                ok, frame = capture.read()
++                if not ok:
++                    sys.exit("The camera stopped sending frames.")
++            else:
++                frame = still
++            height, width = frame.shape[:2]
++            if view is None:
++                print(f"Camera: {width}x{height}")
++                view = View(width, height, args.dfov, args.zoom)
++                body = Body(view, args.height, args.pitch, args.camera_height)
++            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
++            now_ms = max(int(time.monotonic() * 1000), last_ms + 1)
++            result = landmarker.detect_for_video(
++                mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), now_ms)
++            if last_ms:
++                fps = 0.9 * fps + 0.1 * 1000 / (now_ms - last_ms)
++            last_ms = now_ms
++
++            joints = visibility = mask = None
++            if result.pose_landmarks:
++                marks = result.pose_landmarks[0]
++                pixels = np.array([(m.x * width, m.y * height) for m in marks])
++                world = np.array([(m.x, m.y, m.z)
++                                  for m in result.pose_world_landmarks[0]])
++                visibility = np.array([m.visibility for m in marks])
++                joints = body.joints(pixels, world, visibility)
++                if result.segmentation_masks:
++                    mask = view.warp(np.squeeze(
++                        result.segmentation_masks[0].numpy_view()).copy())
++            colour = view.warp(rgb)
++            depth = render(joints, visibility, mask, body.floor, args)
++            distance = None if joints is None else float(body.t[2])
++            picture = preview(colour, depth, distance, fps)
++            if args.image:
++                cv2.imwrite("preview.png", picture)
++                print("player:", distance, "- saved preview.png")
++                return
++            publisher.send(colour, depth)
++            cv2.imshow("Webcam Kinect", picture)
++            if cv2.waitKey(1) == 27:
++                return
++
++
++if __name__ == "__main__":
++    main()
