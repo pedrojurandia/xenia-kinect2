@@ -1108,7 +1108,11 @@ dword_result_t XeKeysAesCbc_entry(dword_t key_num, lpvoid_t inp_ptr,
                                   dword_t inp_size, lpvoid_t out_ptr,
                                   lpvoid_t feed_ptr, dword_t encrypt) {
   uint8_t key[16];
-  if (!inp_ptr || !out_ptr || !feed_ptr || (inp_size % 16) != 0) {
+  XELOGI("XeKeysAesCbc: key 0x{:02X}, {} bytes, {}, feed {}",
+         static_cast<uint32_t>(key_num), static_cast<uint32_t>(inp_size),
+         encrypt ? "encrypt" : "decrypt", feed_ptr ? "given" : "null");
+  if (!inp_ptr || !out_ptr || (inp_size % 16) != 0) {
+    XELOGW("XeKeysAesCbc: invalid parameters");
     return X_STATUS_INVALID_PARAMETER;
   }
   if (!FindAesKey(key_num, key)) {
@@ -1119,7 +1123,23 @@ dword_result_t XeKeysAesCbc_entry(dword_t key_num, lpvoid_t inp_ptr,
 
   XECRYPT_AES_STATE aes;
   XeCryptAesKey_entry(&aes, key);
-  XeCryptAesCbc_entry(&aes, inp_ptr, inp_size, out_ptr, feed_ptr, encrypt);
+  if (feed_ptr) {
+    XeCryptAesCbc_entry(&aes, inp_ptr, inp_size, out_ptr, feed_ptr, encrypt);
+  } else {
+    // Without a feed each block is processed on its own (ECB).
+    const uint8_t* inp = inp_ptr.as<const uint8_t*>();
+    uint8_t* out = out_ptr.as<uint8_t*>();
+    const uint8_t* keytab = reinterpret_cast<const uint8_t*>(aes.keytabenc);
+    for (uint32_t i = 0; i < inp_size; i += 16) {
+      uint8_t block[16];  // In case inp == out.
+      std::memcpy(block, inp + i, 16);
+      if (encrypt) {
+        aes_encrypt_128(keytab, block, out + i);
+      } else {
+        aes_decrypt_128(keytab, block, out + i);
+      }
+    }
+  }
 
   return X_STATUS_SUCCESS;
 }
