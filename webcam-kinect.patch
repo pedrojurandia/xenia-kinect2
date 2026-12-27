@@ -85,7 +85,7 @@ index 7842030..8d84520 100644
    bool Start(const std::string& mode);
  
 diff --git a/src/xenia/kernel/xboxkrnl/nui_kinect_win.cc b/src/xenia/kernel/xboxkrnl/nui_kinect_win.cc
-index 7e6d4ee..503a425 100644
+index 7e6d4ee..6d505b7 100644
 --- a/src/xenia/kernel/xboxkrnl/nui_kinect_win.cc
 +++ b/src/xenia/kernel/xboxkrnl/nui_kinect_win.cc
 @@ -39,6 +39,8 @@
@@ -127,6 +127,15 @@ index 7e6d4ee..503a425 100644
      auto api_version = reinterpret_cast<ApiVersionFn>(
          GetProcAddress(module, "xk_api_version"));
      auto set_log = reinterpret_cast<SetLogCallbackFn>(
+@@ -163,7 +177,7 @@ struct KinectCamera::Impl {
+     close = reinterpret_cast<CloseFn>(GetProcAddress(module, "xk_close"));
+     if (!api_version || !set_log || !open || !frame_size || !read || !close ||
+         api_version() != kRuntimeApiVersion) {
+-      XELOGE("Kinect: {} is not a compatible runtime", xe::path_to_utf8(path));
++      XELOGE("Kinect: kinect/xenia_kinect.dll is not a compatible runtime");
+       SetMessage("The kinect folder does not match this version of Xenia.");
+       FreeLibrary(module);
+       module = nullptr;
 @@ -188,6 +202,10 @@ struct KinectCamera::Impl {
                                              : "did not start");
        in_use |= result == kRuntimeOpenFailed;
