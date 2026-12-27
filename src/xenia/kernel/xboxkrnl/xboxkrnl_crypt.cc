@@ -8,6 +8,9 @@
 */
 
 #include <algorithm>
+#include <array>
+#include <map>
+#include <mutex>
 
 #include "xenia/base/logging.h"
 #include "xenia/base/platform.h"
@@ -1027,6 +1030,66 @@ dword_result_t XeKeysGetKeyProperties_entry(dword_t key) {
   return 0;
 }
 DECLARE_XBOXKRNL_EXPORT1(XeKeysGetKeyProperties, kNone, kImplemented);
+
+// Keys the title stored with XeKeysSetKey.
+static std::mutex title_keys_mutex;
+static std::map<uint32_t, std::array<uint8_t, 16>> title_keys;
+
+static bool FindAesKey(uint32_t key_num, uint8_t (&key)[16]) {
+  {
+    std::lock_guard<std::mutex> lock(title_keys_mutex);
+    auto it = title_keys.find(key_num);
+    if (it != title_keys.end()) {
+      std::memcpy(key, it->second.data(), 16);
+      return true;
+    }
+  }
+  auto it = key_vault.find(static_cast<uint16_t>(key_num));
+  if (it != key_vault.end() && it->second.size() == 16) {
+    std::memcpy(key, it->second.data(), 16);
+    return true;
+  }
+  return false;
+}
+
+dword_result_t XeKeysSetKey_entry(dword_t key_num, lpvoid_t key_buffer,
+                                  dword_t key_size) {
+  // Only 128-bit keys are supported, which is what AES uses here.
+  if (!key_buffer || key_size != 16) {
+    XELOGW("XeKeysSetKey: key 0x{:04X} with unsupported size {}",
+           static_cast<uint32_t>(key_num), static_cast<uint32_t>(key_size));
+    return X_STATUS_INVALID_PARAMETER;
+  }
+
+  std::array<uint8_t, 16> key;
+  std::memcpy(key.data(), key_buffer, key.size());
+
+  std::lock_guard<std::mutex> lock(title_keys_mutex);
+  title_keys[key_num] = key;
+  return X_STATUS_SUCCESS;
+}
+DECLARE_XBOXKRNL_EXPORT1(XeKeysSetKey, kNone, kImplemented);
+
+dword_result_t XeKeysAesCbc_entry(dword_t key_num, lpvoid_t inp_ptr,
+                                  dword_t inp_size, lpvoid_t out_ptr,
+                                  lpvoid_t feed_ptr, dword_t encrypt) {
+  uint8_t key[16];
+  if (!inp_ptr || !out_ptr || !feed_ptr || (inp_size % 16) != 0) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
+  if (!FindAesKey(key_num, key)) {
+    XELOGW("XeKeysAesCbc: key 0x{:04X} is not set",
+           static_cast<uint32_t>(key_num));
+    return X_STATUS_UNSUCCESSFUL;
+  }
+
+  XECRYPT_AES_STATE aes;
+  XeCryptAesKey_entry(&aes, key);
+  XeCryptAesCbc_entry(&aes, inp_ptr, inp_size, out_ptr, feed_ptr, encrypt);
+
+  return X_STATUS_SUCCESS;
+}
+DECLARE_XBOXKRNL_EXPORT1(XeKeysAesCbc, kNone, kImplemented);
 
 dword_result_t XeKeysGetKey_entry(word_t key, lpvoid_t key_buffer,
                                   lpdword_t key_length) {
